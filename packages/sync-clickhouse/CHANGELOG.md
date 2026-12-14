@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.2](https://github.com/workos/sync-engine/compare/sync-clickhouse-v0.2.1...sync-clickhouse-v0.2.2) (2026-12-14)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @workos/sync-engine bumped to 0.4.0
+
 ## [0.2.1](https://github.com/workos/sync-engine/compare/sync-clickhouse-v0.2.0...sync-clickhouse-v0.2.1) (2026-11-19)
 
 

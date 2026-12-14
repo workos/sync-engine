@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0](https://github.com/workos/sync-engine/compare/sync-postgres-v0.3.0...sync-postgres-v0.4.0) (2026-12-14)
+
+
+### Features
+
+* **engine:** Backfill and reconcile group memberships ([#67](https://github.com/workos/sync-engine/issues/67)) ([8de6e87](https://github.com/workos/sync-engine/commit/8de6e87e174e24d20a8393f7975c9ed749a58058))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @workos/sync-engine bumped to 0.4.0
+
 ## [0.3.0](https://github.com/workos/sync-engine/compare/sync-postgres-v0.2.0...sync-postgres-v0.3.0) (2026-11-17)
 
 
