@@ -31,7 +31,7 @@
   },
   "dependencies": {
     "@workos/sync-engine": "workspace:*",
-    "mongodb": "^6.17.0"
+    "mongodb": "^7.9.0"
   },
   "optionalDependencies": {
     "@opentelemetry/sdk-node": "^0.300.0"
