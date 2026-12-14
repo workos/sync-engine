@@ -345,6 +345,10 @@ export class SyncEngine {
         const unlisted = this.unselectedParent(stream)
         if (unlisted) {
           results.push({ stream: stream.name, stats: emptyStats(), pages: 0, complete: true, skippedReason: unlisted })
+          // This call did not list the stream, so hold back its children. A
+          // child listed now would save a completion, and a resumed call
+          // would skip it after the operator selects the missing parent.
+          unfinished.add(stream.name)
           continue
         }
         const parent = stream.list?.parent?.stream
