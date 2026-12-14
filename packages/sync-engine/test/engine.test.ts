@@ -195,3 +195,45 @@ describe('reconcile()', () => {
     expect(events.failed).toBeUndefined()
   })
 })
+
+describe('a stream listed per parent, without its parent', () => {
+  it('is skipped with the reason by backfill and reconcile, not failed', async () => {
+    const reads: string[] = []
+    const destination: Destination = {
+      ...fakeDestination(Promise.resolve()),
+      liveIds: async (s) => {
+        reads.push(s.name)
+        return []
+      },
+    }
+    const engine = new SyncEngine(
+      {
+        destination,
+        environments: [{ name: 'prod', apiKey: 'sk_test_1' }],
+        streams: ['group_memberships'],
+        logger: silentLogger,
+      },
+      {
+        clientFor: () =>
+          new WorkOSClient({
+            apiKey: 'sk_test_1',
+            fetchImpl: async () => Response.json({ data: [], list_metadata: { after: null } }),
+          }),
+      },
+    )
+    const reason = 'parent stream groups is not selected — select it to list group_memberships'
+
+    const backfill = await engine.backfill()
+    expect(backfill.find((r) => r.stream === 'group_memberships')).toMatchObject({
+      complete: true,
+      pages: 0,
+      skippedReason: reason,
+    })
+    const { diffs } = await engine.reconcile({ repair: true })
+    const diff = diffs['prod']!.find((d) => d.stream === 'group_memberships')!
+    expect(diff).toMatchObject({ complete: true, pages: 0, skippedReason: reason })
+    expect(diff.failed).toBeUndefined()
+    // Nothing went looking for a parent table that was never created.
+    expect(reads).toEqual([])
+  })
+})

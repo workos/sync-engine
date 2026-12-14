@@ -162,14 +162,14 @@ whether it is on by default, and how it is backfilled.
 
 ### Authorization
 
-| Table                | Key                                      | Events                          | Backfill                     | Notes                                                                                                      |
-| -------------------- | ---------------------------------------- | ------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `groups`             | `id`                                     | `group.created/updated/deleted` | per organization             |                                                                                                            |
-| `group_memberships`  | `(group_id, organization_membership_id)` | `group.member_added/removed`    | none                         | Payload is ids only. Memberships that predate the sync are not mirrored.                                   |
-| `roles`              | `slug`                                   | `role.created/updated/deleted`  | `/authorization/roles`       | **Events carry no `id`**, so slug is the key. List is unpaginated.                                         |
-| `organization_roles` | `(organization_id, slug)`                | `organization_role.*`           | per organization             |                                                                                                            |
-| `permissions`        | `slug`                                   | `permission.*`                  | `/authorization/permissions` |                                                                                                            |
-| `feature_flags`      | `slug`                                   | `flag.*`                        | `/feature-flags`             | Flags are defined per project, so every environment key lists the same flags; each appears once per `_env` |
+| Table                | Key                                      | Events                          | Backfill                     | Notes                                                                                                                                                      |
+| -------------------- | ---------------------------------------- | ------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `groups`             | `id`                                     | `group.created/updated/deleted` | per organization             |                                                                                                                                                            |
+| `group_memberships`  | `(group_id, organization_membership_id)` | `group.member_added/removed`    | per group                    | Payload is ids only. Backfill and `reconcile` list the members of each group and keep the same pair of ids. Select `groups` too, or the stream is skipped. |
+| `roles`              | `slug`                                   | `role.created/updated/deleted`  | `/authorization/roles`       | **Events carry no `id`**, so slug is the key. List is unpaginated.                                                                                         |
+| `organization_roles` | `(organization_id, slug)`                | `organization_role.*`           | per organization             |                                                                                                                                                            |
+| `permissions`        | `slug`                                   | `permission.*`                  | `/authorization/permissions` |                                                                                                                                                            |
+| `feature_flags`      | `slug`                                   | `flag.*`                        | `/feature-flags`             | Flags are defined per project, so every environment key lists the same flags; each appears once per `_env`                                                 |
 
 ### Logs
 

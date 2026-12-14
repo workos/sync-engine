@@ -27,6 +27,7 @@ import { streamByName } from '../catalog.js'
 import type { Logger, StreamDef, WriteStats } from '../types.js'
 import { addStats, emptyStats } from '../types.js'
 import { redacting } from '../redact.js'
+import { listRateKey, parentTargets } from './parents.js'
 
 /**
  * Pages one `backfill()` call may still fetch. Mutable on purpose: one object
@@ -89,6 +90,11 @@ export async function backfillStream(
   stream: StreamDef,
   opts: BackfillOptions,
 ): Promise<BackfillStreamResult> {
+  // Record this time before the first page. A membership row has no
+  // `updated_at`, so the engine uses this time for it. An event that WorkOS
+  // creates after the listing starts is then newer than the row, and wins
+  // the staleness gate when the tail replays it.
+  const observedAt = new Date().toISOString()
   const stats = emptyStats()
   const progress = opts.progress ?? { pages: 0 }
   const label = opts.purpose ?? 'backfill'
@@ -148,7 +154,19 @@ export async function backfillStream(
     return carried.length > 0 ? { doneThrough, doneParents: carried } : { doneThrough }
   }
 
-  const write = async (rows: Record<string, unknown>[]) => {
+  const map = stream.list.map
+  const write = async (listed: Record<string, unknown>[], parent: Record<string, string> = {}) => {
+    const rows = map ? listed.map((data) => map(data, parent)) : listed
+    // A listed membership is live upstream, so relink it. An upsert never
+    // clears a tombstone: a membership that WorkOS removed and added again
+    // while the sync was down would stay removed.
+    if (stream.membership) {
+      return destination.relink(
+        stream,
+        opts.env,
+        rows.map((data) => ({ data, updatedAt: observedAt })),
+      )
+    }
     // REST is the authoritative full object, so it replaces `_raw` rather than
     // merging into it.
     const s = await destination.upsert(
@@ -168,12 +186,7 @@ export async function backfillStream(
     return s
   }
 
-  const rateKey =
-    stream.list.rateKey === 'directory'
-      ? 'directory'
-      : stream.list.rateKey === 'user_management'
-        ? 'user_management'
-        : 'global'
+  const rateKey = listRateKey(stream)
 
   /**
    * Charged as soon as a page is fetched, before its write: a page whose
@@ -190,33 +203,32 @@ export async function backfillStream(
   }
 
   if (stream.list.parent) {
-    const parentDef = streamByName(stream.list.parent.stream)
-    // Sorted here, not by the destination: the watermark compares ids the
-    // way this sort orders them, and a database collation need not.
-    const parents = (parentDef ? await destination.liveIds(parentDef, opts.env) : []).sort()
+    // Sorted by id, the order the watermark compares them in.
+    const parents = await parentTargets(destination, stream, opts.env)
     opts.logger?.info(`${label} starting (per-parent)`, {
       stream: stream.name,
       parents: parents.length,
     })
-    for (const pid of parents) {
+    for (const target of parents) {
+      const pid = target.id
       if (parentDone(pid)) continue
       // The previous parent's checkpoint is already written, so stopping here
       // leaves nothing to redo.
       if (spent()) return paused({ parent: pid })
-      const usePath = stream.list.parent.from === 'path'
-      const path = usePath ? stream.list.path.replace(`{${stream.list.parent.param}}`, pid) : stream.list.path
-      const params: Record<string, string> = { ...stream.list.params }
-      if (!usePath) params[stream.list.parent.param] = pid
-      // Per-directory rate limits do not aggregate, so bucket per parent.
-      const key = rateKey === 'directory' ? `directory:${pid}` : rateKey
       // A checkpoint taken inside this parent names it, so its listing picks
       // up at that page rather than from the parent's first one.
       const startAfter = prior?.parent === pid ? (prior.after ?? null) : null
 
-      for await (const page of api.paginate(path, params, key, stream.list.shape ?? 'list', startAfter)) {
+      for await (const page of api.paginate(
+        target.path,
+        target.params,
+        target.rateKey,
+        stream.list.shape ?? 'list',
+        startAfter,
+      )) {
         progress.pages++
         charge()
-        Object.assign(stats, addStats(stats, await write(page.rows)))
+        Object.assign(stats, addStats(stats, await write(page.rows, target.context)))
         // A last page is completion whatever the budget says, and the parent
         // boundary below records it. Every other page is checkpointed inside
         // the parent — after the write, never before it — so a crash or a

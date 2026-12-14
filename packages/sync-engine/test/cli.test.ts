@@ -275,8 +275,11 @@ describe('commands that need no database', () => {
 
   it('lists the catalog for streams', async () => {
     expect(await runCli(spec, ['streams'])).toBe(0)
-    const rows = JSON.parse(out.join('')) as { stream: string; default: string }[]
+    const rows = JSON.parse(out.join('')) as { stream: string; default: string; backfill: string }[]
     expect(rows.some((r) => r.stream === 'users' && r.default === 'yes')).toBe(true)
+    // Group memberships are listed per group; directory group memberships have no list endpoint.
+    expect(rows.find((r) => r.stream === 'group_memberships')?.backfill).toBe('yes')
+    expect(rows.find((r) => r.stream === 'directory_group_memberships')?.backfill).toBe('no')
   })
 
   it('prints the DDL for init --print-sql through the spec, with the flags', async () => {

@@ -45,8 +45,16 @@ export interface ListEndpoint {
   /**
    * Stream this endpoint must be iterated over (N+1). The engine lists the
    * parent first and then calls this endpoint once per parent row.
+   *
+   * `context` names more path placeholders to fill from each parent. Each
+   * one maps to a top-level field of the stored payload of the parent row.
+   * The engine lists the members of a group under its organization, so
+   * `{ organization_id: 'organization_id' }` fills `{organization_id}` from
+   * the group. If the payload of a live parent has no such field, the
+   * listing stops with an error. The engine does not skip that parent: in a
+   * reconcile, all of its children would then look like missed deletes.
    */
-  parent?: { stream: string; param: string; from?: string }
+  parent?: { stream: string; param: string; from?: string; context?: Record<string, string> }
   /**
    * Rate-limit bucket. Defaults to `global`. `directory` uses the per-directory
    * 4 req/s limit documented for /directory_users.
@@ -57,6 +65,16 @@ export interface ListEndpoint {
    * `{data, list_metadata}`; a few return a bare array.
    */
   shape?: 'list' | 'array'
+  /**
+   * Change each listed object into the row of the stream. `parent` holds the
+   * values from the parent: its id under `parent.param`, and each `context`
+   * field. Use it when the endpoint gives a related object, not the row. For
+   * example, the group members endpoint gives organization memberships, and
+   * the rows of `group_memberships` are `{group_id,
+   * organization_membership_id}` pairs. The result must have the key of the
+   * stream at its column paths, in the same shape that its events write.
+   */
+  map?: (data: Record<string, unknown>, parent: Record<string, string>) => Record<string, unknown>
 }
 
 export interface StreamEvents {
@@ -102,6 +120,17 @@ export interface StreamDef extends TableDef {
   list?: ListEndpoint
   /** Get-by-id endpoint used for hydration and delete detection. */
   get?: (id: string) => string
+  /**
+   * The rows are relationships that `link` and `unlink` events write, and a
+   * relationship can come back after a removal. Backfill and reconcile then
+   * write a listed row with `relink`, which clears a tombstone. They do not
+   * use `upsert`, which never clears one. A reconcile repair tombstones a
+   * row that is gone upstream with `unlink`, not `delete`, because only
+   * `unlink` has a staleness gate. The row has no `updated_at`, so these
+   * writes use the time that the listing started. An event that WorkOS
+   * creates after that time wins over them, before or after they land.
+   */
+  membership?: boolean
   /**
    * Payload transform applied before write. Used for events that wrap the
    * object (e.g. `organization_domain.verification_failed`). It must return

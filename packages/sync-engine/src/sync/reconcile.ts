@@ -28,13 +28,13 @@
  * so. A call therefore overshoots by at most `max` pages, and the streams
  * not started are left for a later call with `resume`.
  */
-import type { Destination, FreshnessRow } from '../destination.js'
+import type { Destination, FreshnessRow, IdDiff, Row } from '../destination.js'
 import type { PageBudget } from './backfill.js'
-import { streamByName } from '../catalog.js'
 import type { WorkOSClient } from '../workos/client.js'
 import type { Logger, StreamDef } from '../types.js'
 import { redacting } from '../redact.js'
 import { keyPayload, remoteKey } from './diff.js'
+import { listRateKey, parentTargets } from './parents.js'
 
 export async function freshness(
   destination: Destination,
@@ -130,6 +130,9 @@ export async function diffStream(
     progress?: { pages: number }
   } = {},
 ): Promise<DiffResult> {
+  // Record this time before the live set and before the first page. The
+  // membership repairs use it; see `repair`.
+  const observedAt = new Date().toISOString()
   destination = redacting(destination)
   api = api.withPhase('reconcile')
   if (!stream.list || stream.mode === 'append') {
@@ -164,15 +167,14 @@ export async function diffStream(
   }
 
   const list = stream.list
+  const rateKey = listRateKey(stream)
 
-  const rateKey =
-    list.rateKey === 'directory' ? 'directory' : list.rateKey === 'user_management' ? 'user_management' : 'global'
-
-  // The parent ids are read here, before the diff starts, never from inside
-  // the generator below. The destination drains the pages while holding one
-  // pinned connection (its staging table is per session), so a read that
-  // went through the pool from inside the generator would wait for a free
-  // connection while the diff waited for the next page. With a pool of one
+  // The parent ids, and the parent payloads a `context` needs, are read
+  // here, before the diff starts, never from inside the generator below.
+  // The destination drains the pages while holding one pinned connection
+  // (its staging table is per session), so a read that went through the
+  // pool from inside the generator would wait for a free connection while
+  // the diff waited for the next page. With a pool of one
   // that is a deadlock, and the reconcile never finishes.
   //
   // The cost of reading them here, rather than after the destination has
@@ -182,8 +184,7 @@ export async function diffStream(
   // The window is milliseconds against a listing that takes minutes; closing
   // it needs a parent read on the diff's own connection, which the interface
   // does not offer.
-  const parent = list.parent
-  const parents = parent ? await destination.liveIds(streamByName(parent.stream)!, env) : []
+  const parents = list.parent ? await parentTargets(destination, stream, env) : []
 
   // Charged as each page arrives, before the destination stages it, the way
   // a backfill charges a page before its write. The count lives in the
@@ -210,25 +211,24 @@ export async function diffStream(
    * loop, the rate keys — is exactly what it was when the diff ran here in
    * memory; it is a generator so the destination can consume each page as it
    * arrives instead of this function collecting them all first. It talks to
-   * the API only, for the reason above.
+   * the API only, for the reason above. A stream with `list.map` gives the
+   * changed rows. Then the destination finds each key at its catalog path,
+   * as for a row from an event.
    */
+  const shape = (rows: Record<string, unknown>[], parent: Record<string, string>) =>
+    list.map ? rows.map((data) => list.map!(data, parent)) : rows
   async function* remotePages(): AsyncGenerator<Record<string, unknown>[]> {
-    if (parent) {
-      for (const pid of parents) {
-        const usePath = parent.from === 'path'
-        const path = usePath ? list.path.replace(`{${parent.param}}`, pid) : list.path
-        const params: Record<string, string> = { ...list.params }
-        if (!usePath) params[parent.param] = pid
-        const key = rateKey === 'directory' ? `directory:${pid}` : rateKey
-        for await (const page of api.paginate(path, params, key, list.shape ?? 'list')) {
+    if (list.parent) {
+      for (const target of parents) {
+        for await (const page of api.paginate(target.path, target.params, target.rateKey, list.shape ?? 'list')) {
           charge()
-          yield page.rows as Record<string, unknown>[]
+          yield shape(page.rows as Record<string, unknown>[], target.context)
         }
       }
     } else {
       for await (const page of api.paginate(list.path, list.params ?? {}, rateKey, list.shape ?? 'list')) {
         charge()
-        yield page.rows as Record<string, unknown>[]
+        yield shape(page.rows as Record<string, unknown>[], {})
       }
     }
   }
@@ -236,7 +236,8 @@ export async function diffStream(
   // A tombstoned row is not live, so one that still exists upstream reports
   // as `remoteOnly`, and repair upserts it without clearing the tombstone
   // (deletion is terminal). The in-memory diff behaved the same way; this
-  // moves the diff, it does not decide that question.
+  // moves the diff, it does not decide that question. A membership is the
+  // exception: it can come back, so repair relinks it. See `repair`.
   const diff = await destination.diffIds(stream, env, remotePages())
   const { matched, localOnly } = diff
   // A destination never returns an unkeyed payload; the filter is belt and braces.
@@ -252,31 +253,71 @@ export async function diffStream(
   }
 
   if (opts.repair && (localOnly.length > 0 || diff.remoteOnly.length > 0)) {
-    const now = new Date().toISOString()
-    let deleted = 0
-    let inserted = 0
-    if (localOnly.length > 0) {
-      const s = await destination.delete(
-        stream,
-        env,
-        localOnly.map((id) => ({ data: keyPayload(stream, id), updatedAt: now })),
-      )
-      deleted = s.deleted
-    }
-    if (diff.remoteOnly.length > 0) {
-      const rows = diff.remoteOnly.map((data) => ({
-        data,
-        updatedAt:
-          (typeof data['updated_at'] === 'string' && data['updated_at']) ||
-          (typeof data['created_at'] === 'string' && data['created_at']) ||
-          now,
-      }))
-      const s = await destination.upsert(stream, env, rows, 'replace')
-      inserted = s.created + s.updated
-    }
-    result.repaired = { deleted, inserted }
-    opts.logger?.info('repaired drift', { stream: stream.name, deleted, inserted })
+    result.repaired = await repair(destination, env, stream, diff, observedAt)
+    opts.logger?.info('repaired drift', { stream: stream.name, ...result.repaired })
   }
 
   return result
 }
+
+/**
+ * Repair the drift: tombstone the rows that are gone upstream, and insert
+ * the rows that are missing here.
+ *
+ * A membership stream is different in three ways. Repair relinks a missing
+ * row instead of an upsert, because only `relink` clears a tombstone, and a
+ * tombstoned membership that is live upstream must come back. Repair
+ * unlinks a gone row instead of a delete, because only `unlink` has a
+ * staleness gate. Both writes use `observedAt`, the time the diff started,
+ * not the time of the repair.
+ *
+ * A membership has no `updated_at`, and an event that WorkOS creates during
+ * the listing is newer than `observedAt`. If the tail replays such a re-add
+ * or removal after the repair, the event wins the staleness gate. If the
+ * tail applies it before the repair, the repair loses the gate and changes
+ * nothing. A `delete` there would tombstone a re-added membership after the
+ * cursor passed its event, and no later tick would bring it back.
+ */
+async function repair(
+  destination: Destination,
+  env: string,
+  stream: StreamDef,
+  diff: IdDiff,
+  observedAt: string,
+): Promise<{ deleted: number; inserted: number }> {
+  const now = stream.membership ? observedAt : new Date().toISOString()
+  let deleted = 0
+  let inserted = 0
+  if (diff.localOnly.length > 0) {
+    const rows = diff.localOnly.map((id) => ({ data: keyPayload(stream, id), updatedAt: now }))
+    const s = stream.membership
+      ? await destination.unlink(stream, env, rows)
+      : await destination.delete(stream, env, rows)
+    deleted = s.deleted
+  }
+  if (diff.remoteOnly.length > 0) {
+    const s = stream.membership
+      ? await destination.relink(
+          stream,
+          env,
+          diff.remoteOnly.map((data) => ({ data, updatedAt: observedAt })),
+        )
+      : await destination.upsert(
+          stream,
+          env,
+          diff.remoteOnly.map((data) => restRow(data, now)),
+          'replace',
+        )
+    inserted = s.created + s.updated
+  }
+  return { deleted, inserted }
+}
+
+/** A REST object as a row, stamped with its own `updated_at`, else `created_at`, else `fallback`. */
+const restRow = (data: Record<string, unknown>, fallback: string): Row => ({
+  data,
+  updatedAt:
+    (typeof data['updated_at'] === 'string' && data['updated_at']) ||
+    (typeof data['created_at'] === 'string' && data['created_at']) ||
+    fallback,
+})

@@ -36,6 +36,23 @@ describe('selectStreams', () => {
   })
 })
 
+describe('group memberships', () => {
+  it('are listed per group, as the pair of ids their events carry', () => {
+    const stream = streamByName('group_memberships')!
+    expect(stream.membership).toBe(true)
+    expect(stream.list?.parent).toMatchObject({ stream: 'groups', param: 'group_id', from: 'path' })
+    const om = { object: 'organization_membership', id: 'om_01', user_id: 'user_01', organization_id: 'org_01' }
+    expect(stream.list!.map!(om, { group_id: 'group_01', organization_id: 'org_01' })).toEqual({
+      group_id: 'group_01',
+      organization_membership_id: 'om_01',
+    })
+  })
+
+  it('stay event-only for directory groups, which have no list endpoint', () => {
+    expect(streamByName('directory_group_memberships')!.list).toBeUndefined()
+  })
+})
+
 describe('user references', () => {
   it('names the columns of a stream that hold a user id, and the users key itself', () => {
     expect(userReferenceColumns(streamByName('users')!).map((c) => c.name)).toEqual(['id'])
