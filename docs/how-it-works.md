@@ -100,7 +100,9 @@ timestamp is a no-op.
 
 `_updated_at` is the object's own `updated_at` when present, otherwise the
 event's `created_at`, otherwise (during backfill, for an object with neither)
-the engine's wall clock at write time.
+the engine's wall clock at write time. A listed group membership is the
+exception: it gets the engine's wall clock at the start of the listing. See
+[Deletes](#deletes) for the reason.
 
 It is never a database `now()` and never a trigger. A destination-stamped
 timestamp records when _you_ wrote, which is not comparable across delivery
@@ -162,6 +164,20 @@ Memberships are the exception: `group.member_added` after
 Because a membership can come back, both its writes are staleness-gated: a
 re-add or a removal older than the row is a no-op. That matters when an event
 is replayed from quarantine after newer ones have landed.
+
+Backfill and `reconcile --repair` also write `group_memberships` with these
+rules. A listed membership is live upstream, so they relink it. If WorkOS
+removes a membership and adds it again while the sync is down, the next
+backfill brings it back. `reconcile --repair` unlinks a membership that the
+listing does not show. Unlike a delete, this tombstone has a staleness gate.
+
+A membership has no `updated_at`, so these writes use the time that the
+listing started, from the engine's clock. An event that WorkOS creates after
+that time is newer than the write. If the tail applies the event after the
+write, the event wins the staleness gate. If the tail applies it first, the
+write is a no-op. Thus a removal or a re-add during a listing is not lost. If
+the engine's clock is ahead of the WorkOS clock, an event in that gap loses to
+the row until the next `reconcile --repair`.
 
 A `404` on any hydration fetch is also treated as a delete, which repairs
 deletes whose event you never received.

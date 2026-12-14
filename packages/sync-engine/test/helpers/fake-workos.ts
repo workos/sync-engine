@@ -43,6 +43,9 @@ export class FakeWorkOS {
   directories = new Map<string, Record<string, unknown>>()
   directoryUsers = new Map<string, Record<string, unknown>>()
   connections = new Map<string, Record<string, unknown>>()
+  groups = new Map<string, Record<string, unknown>>()
+  /** Group id to the ids of the organization memberships in it. */
+  groupMembers = new Map<string, Set<string>>()
   events: WorkOSEvent[] = []
   requestLog: string[] = []
   /** The User-Agent of every request, in order. */
@@ -65,12 +68,17 @@ export class FakeWorkOS {
     return new Date(Date.now() - 60_000 + tick).toISOString()
   }
 
-  private emit(event: string, data: Record<string, unknown>, context?: Record<string, unknown>): WorkOSEvent {
+  private emit(
+    event: string,
+    data: Record<string, unknown>,
+    context?: Record<string, unknown>,
+    createdAt?: string,
+  ): WorkOSEvent {
     const e: WorkOSEvent = {
       id: id('event_'),
       event,
       data,
-      created_at: this.now(),
+      created_at: createdAt ?? this.now(),
       ...(context ? { context } : {}),
     }
     this.events.push(e)
@@ -235,6 +243,47 @@ export class FakeWorkOS {
     this.memberships.set(mid, m)
     this.emit('organization_membership.created', m)
     return m
+  }
+
+  createGroup(orgId: string, fields: Partial<Record<string, unknown>> = {}): Record<string, unknown> {
+    const gid = (fields['id'] as string) ?? id('group_')
+    const g = {
+      object: 'group',
+      id: gid,
+      organization_id: orgId,
+      name: `Group ${gid.slice(-4)}`,
+      description: null,
+      created_at: this.now(),
+      updated_at: this.now(),
+      ...fields,
+    }
+    this.groups.set(gid, g)
+    this.groupMembers.set(gid, new Set())
+    this.emit('group.created', g)
+    return g
+  }
+
+  /**
+   * Add an organization membership to a group. The event carries the pair of
+   * ids and nothing else, as the real one does. `at` sets the event's
+   * `created_at` where a test needs it on the real clock rather than this
+   * fake's, which runs a minute behind.
+   */
+  addGroupMember(groupId: string, omId: string, opts: { at?: string } = {}): WorkOSEvent {
+    const members = this.groupMembers.get(groupId)
+    if (!members) throw new Error(`no such group: ${groupId}`)
+    members.add(omId)
+    return this.emit('group.member_added', { group_id: groupId, organization_membership_id: omId }, undefined, opts.at)
+  }
+
+  removeGroupMember(groupId: string, omId: string, opts: { at?: string } = {}): WorkOSEvent {
+    this.groupMembers.get(groupId)?.delete(omId)
+    return this.emit(
+      'group.member_removed',
+      { group_id: groupId, organization_membership_id: omId },
+      undefined,
+      opts.at,
+    )
   }
 
   createInvitation(orgId: string, fields: Partial<Record<string, unknown>> = {}): Record<string, unknown> {
@@ -419,7 +468,16 @@ export class FakeWorkOS {
     const sessionsGet = /^\/user_management\/users\/([^/]+)\/sessions$/.exec(path)
     if (sessionsGet) return json({ data: [], list_metadata: { after: null } })
     const orgGroups = /^\/organizations\/([^/]+)\/groups$/.exec(path)
-    if (orgGroups) return json({ data: [], list_metadata: { after: null } })
+    if (orgGroups) return json(listOf(this.groups, (g) => g['organization_id'] === orgGroups[1]))
+    const groupMembers = /^\/organizations\/([^/]+)\/groups\/([^/]+)\/organization-memberships$/.exec(path)
+    if (groupMembers) {
+      // A group is only found under its own organization.
+      const group = this.groups.get(groupMembers[2]!)
+      if (!group || group['organization_id'] !== groupMembers[1]) return json({ message: 'Group not found' }, 404)
+      const members = this.groupMembers.get(groupMembers[2]!) ?? new Set()
+      // The members come back as the organization membership objects.
+      return json(listOf(this.memberships, (m) => members.has(m['id'] as string)))
+    }
     const orgRoles = /^\/authorization\/organizations\/([^/]+)\/roles$/.exec(path)
     if (orgRoles) return json({ object: 'list', data: [] })
 

@@ -1086,6 +1086,281 @@ describe('reconciliation', () => {
   })
 })
 
+/** Runs `afterDiff` once, when the diff is done and before the engine repairs it. */
+class TailBeforeRepair extends PostgresDestination {
+  afterDiff?: () => Promise<unknown>
+  override async diffIds(...args: Parameters<PostgresDestination['diffIds']>) {
+    const diff = await super.diffIds(...args)
+    const hook = this.afterDiff
+    this.afterDiff = undefined
+    await hook?.()
+    return diff
+  }
+}
+
+describe('group memberships', () => {
+  let db: SqlClient
+  let fake: FakeWorkOS
+
+  beforeEach(async () => {
+    db = await createTestDb()
+    resetIds()
+    fake = new FakeWorkOS()
+  })
+  afterEach(async () => {
+    await db.close()
+  })
+
+  const GROUPS = ['users', 'organizations', 'organization_memberships', 'groups', 'group_memberships', 'events']
+
+  /** The engine, with `afterFetch` called once each response is ready, before the engine reads it. */
+  const engineFor = (
+    streams = GROUPS,
+    afterFetch?: (path: string) => Promise<void> | void,
+    destination: Destination = new PostgresDestination({ db, schema: 'workos' }),
+  ) =>
+    new SyncEngine(
+      {
+        destination,
+        environments: [{ name: 'prod', apiKey: 'sk_test_1' }],
+        streams,
+        logger: silentLogger,
+        lagWindowMs: 0,
+      },
+      {
+        clientFor: () =>
+          new WorkOSClient({
+            apiKey: 'sk_test_1',
+            apiUrl: 'http://fake.workos.local',
+            pageSize: 100,
+            fetchImpl: async (input, init) => {
+              const response = await fake.fetchImpl(input, init)
+              await afterFetch?.(new URL(String(input)).pathname)
+              return response
+            },
+          }),
+      },
+    )
+
+  /** Organization membership ids in the group, live or tombstoned. */
+  const members = async (gid: string, live = true) => {
+    const r = await db.query<{ organization_membership_id: string }>(
+      `select organization_membership_id from workos.group_memberships
+       where group_id = $1 and "_deleted_at" is ${live ? '' : 'not '}null order by 1`,
+      [gid],
+    )
+    return r.rows.map((x) => x.organization_membership_id)
+  }
+  /** An organization with `n` organization memberships, and one group in it. */
+  const setup = (n: number) => {
+    const org = fake.createOrganization()['id'] as string
+    const oms = Array.from(
+      { length: n },
+      () => fake.createMembership(fake.createUser()['id'] as string, org)['id'] as string,
+    )
+    const gid = fake.createGroup(org)['id'] as string
+    return { org, oms, gid }
+  }
+  /** The real clock. This fake's own runs a minute behind, older than any listing. */
+  const now = () => ({ at: new Date().toISOString() })
+  /** Lets the clock move on, so a write stamped after an event is strictly newer than it. */
+  const later = () => new Promise<void>((r) => setTimeout(r, 20))
+
+  it('backfills memberships that predate the sync, listed per group under its organization', async () => {
+    const { org, oms, gid } = setup(2)
+    fake.addGroupMember(gid, oms[0]!)
+    fake.addGroupMember(gid, oms[1]!)
+    const other = setup(1)
+    fake.addGroupMember(other.gid, other.oms[0]!)
+
+    const engine = engineFor()
+    const results = await engine.backfill()
+    expect(results.find((r) => r.stream === 'group_memberships')).toMatchObject({ complete: true, pages: 2 })
+    expect(fake.requestLog).toContainEqual(
+      expect.stringMatching(`^/organizations/${org}/groups/${gid}/organization-memberships`),
+    )
+    expect(await members(gid)).toEqual(oms)
+    expect(await members(other.gid)).toEqual(other.oms)
+
+    // The row is the pair the events write, not the organization membership.
+    const raw = await db.query<{ _raw: unknown }>(`select "_raw" from workos.group_memberships where group_id = $1`, [
+      other.gid,
+    ])
+    expect(raw.rows[0]!._raw).toEqual({ group_id: other.gid, organization_membership_id: other.oms[0] })
+
+    // Replaying the events from before the listing changes nothing.
+    await engine.tick()
+    expect(await members(gid)).toEqual(oms)
+  })
+
+  it('brings back a membership removed and added again while the sync was down', async () => {
+    const { oms, gid } = setup(1)
+    fake.addGroupMember(gid, oms[0]!)
+    const engine = engineFor()
+    await engine.backfill()
+    fake.removeGroupMember(gid, oms[0]!, now())
+    await engine.tick()
+    expect(await members(gid, false)).toEqual(oms)
+
+    // Added again with no event the engine sees. An upsert would leave the tombstone.
+    fake.groupMembers.get(gid)!.add(oms[0]!)
+    await engine.backfill()
+    expect(await members(gid)).toEqual(oms)
+  })
+
+  it('lets a removal and an add made while backfill lists land when the tail replays them', async () => {
+    const { oms, gid } = setup(3)
+    const [removed, kept, added] = oms as [string, string, string]
+    fake.addGroupMember(gid, removed)
+    fake.addGroupMember(gid, kept)
+    let fired = false
+    const engine = engineFor(GROUPS, (path) => {
+      if (fired || !path.endsWith(`/groups/${gid}/organization-memberships`)) return
+      fired = true
+      // Just after the page is served: it shows `removed` and not `added`.
+      fake.removeGroupMember(gid, removed, now())
+      fake.addGroupMember(gid, added, now())
+      return later()
+    })
+
+    await engine.backfill()
+    expect(await members(gid)).toEqual([removed, kept])
+
+    // Both events are newer than the time the listing began, which the rows carry.
+    await engine.tick()
+    expect(await members(gid)).toEqual([kept, added])
+    expect(await members(gid, false)).toEqual([removed])
+  })
+
+  it('reconciles memberships: tombstones the gone, inserts the missing, and revives a tombstoned one', async () => {
+    const { oms, gid } = setup(4)
+    const [gone, kept, back, missing] = oms as [string, string, string, string]
+    for (const om of [gone, kept, back]) fake.addGroupMember(gid, om)
+    const engine = engineFor()
+    await engine.backfill()
+    fake.removeGroupMember(gid, back, now())
+    await engine.tick()
+    expect(await members(gid)).toEqual([gone, kept])
+
+    // Drift no event reports: one removed, one added, one added back.
+    const upstream = fake.groupMembers.get(gid)!
+    upstream.delete(gone)
+    upstream.add(missing)
+    upstream.add(back)
+
+    const pair = (om: string) => JSON.stringify([gid, om])
+    const report = (await engine.reconcile()).diffs['prod']!.find((d) => d.stream === 'group_memberships')!
+    expect(report).toMatchObject({ matched: 1, localOnly: [pair(gone)], remoteOnly: [pair(back), pair(missing)] })
+
+    const repaired = (await engine.reconcile({ repair: true })).diffs['prod']!.find(
+      (d) => d.stream === 'group_memberships',
+    )!
+    expect(repaired.repaired).toEqual({ deleted: 1, inserted: 2 })
+    expect(await members(gid)).toEqual([kept, back, missing])
+    expect(await members(gid, false)).toEqual([gone])
+
+    const again = (await engine.reconcile()).diffs['prod']!.find((d) => d.stream === 'group_memberships')!
+    expect(again).toMatchObject({ matched: 3, localOnly: [], remoteOnly: [] })
+  })
+
+  it('lets a re-add and a removal made while reconcile lists land when the tail replays them', async () => {
+    const { oms, gid } = setup(3)
+    const [readded, kept, removed] = oms as [string, string, string]
+    fake.addGroupMember(gid, readded)
+    fake.addGroupMember(gid, kept)
+    let armed = false
+    const engine = engineFor(GROUPS, (path) => {
+      if (!armed || !path.endsWith(`/groups/${gid}/organization-memberships`)) return
+      armed = false
+      // Just after the page is served: it shows `removed` and not `readded`.
+      fake.addGroupMember(gid, readded, now())
+      fake.removeGroupMember(gid, removed, now())
+      return later()
+    })
+    await engine.backfill()
+    await engine.tick()
+
+    // Drift no event reports: `readded` left, `removed` joined.
+    fake.groupMembers.get(gid)!.delete(readded)
+    fake.groupMembers.get(gid)!.add(removed)
+
+    armed = true
+    const { diffs } = await engine.reconcile({ repair: true, streams: ['group_memberships'] })
+    expect(diffs['prod']![0]!.repaired).toEqual({ deleted: 1, inserted: 1 })
+    expect(await members(gid)).toEqual([kept, removed])
+
+    // The repair is stamped with the time the diff began, so both events,
+    // made after that, win the staleness gate.
+    await engine.tick()
+    expect(await members(gid)).toEqual([readded, kept])
+    expect(await members(gid, false)).toEqual([removed])
+  })
+
+  it('does not tombstone a membership that the tail adds back between the diff and the repair', async () => {
+    const { oms, gid } = setup(2)
+    const [readded, kept] = oms as [string, string]
+    fake.addGroupMember(gid, readded)
+    fake.addGroupMember(gid, kept)
+    const destination = new TailBeforeRepair({ db, schema: 'workos' })
+    let armed = false
+    const engine = engineFor(
+      GROUPS,
+      async (path) => {
+        if (!armed || !path.endsWith(`/groups/${gid}/organization-memberships`)) return
+        armed = false
+        // Just after the page is served, which does not show `readded`.
+        await later()
+        fake.addGroupMember(gid, readded, now())
+      },
+      destination,
+    )
+    await engine.backfill()
+    await engine.tick()
+
+    // Removed before the reconcile begins. The tail has not applied it yet.
+    fake.removeGroupMember(gid, readded, now())
+    await later()
+    armed = true
+    // The tail applies the removal and the newer re-add before the repair.
+    destination.afterDiff = () => engine.tick()
+    const { diffs } = await engine.reconcile({ repair: true, streams: ['group_memberships'] })
+    expect(diffs['prod']![0]).toMatchObject({
+      localOnly: [JSON.stringify([gid, readded])],
+      repaired: { deleted: 0, inserted: 0 },
+    })
+    expect(await members(gid)).toEqual(oms)
+
+    // The cursor is past the re-add, so no later tick could restore the row.
+    await engine.tick()
+    expect(await members(gid)).toEqual(oms)
+    const again = await engine.reconcile({ streams: ['group_memberships'] })
+    expect(again.diffs['prod']![0]).toMatchObject({ matched: 2, localOnly: [], remoteOnly: [] })
+  })
+
+  it('skips them cleanly without groups, and leaves directory group memberships event-only', async () => {
+    const engine = engineFor(['organizations', 'group_memberships', 'directory_group_memberships', 'events'])
+    const unlisted = /parent stream groups is not selected/
+
+    const results = await engine.backfill()
+    expect(results.find((r) => r.stream === 'group_memberships')).toMatchObject({
+      complete: true,
+      skippedReason: expect.stringMatching(unlisted),
+    })
+    expect(results.find((r) => r.stream === 'directory_group_memberships')).toMatchObject({
+      complete: true,
+      skippedReason: expect.stringMatching(/no list endpoint/),
+    })
+
+    const { diffs } = await engine.reconcile({ repair: true })
+    const groupDiff = diffs['prod']!.find((d) => d.stream === 'group_memberships')!
+    expect(groupDiff).toMatchObject({ complete: true, skippedReason: expect.stringMatching(unlisted) })
+    expect(groupDiff.failed).toBeUndefined()
+    expect(diffs['prod']!.find((d) => d.stream === 'directory_group_memberships')!.skippedReason).toMatch(
+      /no list endpoint/,
+    )
+  })
+})
+
 describe('single-writer lease', () => {
   let db: SqlClient
   let fake: FakeWorkOS

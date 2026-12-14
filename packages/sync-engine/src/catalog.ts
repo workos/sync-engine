@@ -442,10 +442,11 @@ export const STREAMS: StreamDef[] = [
   },
   {
     name: 'group_memberships',
-    description: 'Group membership, from group.member_added / member_removed events',
+    description: 'Group membership, from group.member_added / member_removed events and the group members list',
     mode: 'mirror',
     group: 'authorization',
     key: ['group_id', 'organization_membership_id'],
+    membership: true,
     columns: [
       { name: 'group_id', type: 'text', path: 'group_id', index: true },
       {
@@ -460,6 +461,20 @@ export const STREAMS: StreamDef[] = [
     events: {
       upsert: ['group.member_added'],
       delete: ['group.member_removed'],
+    },
+    // The engine lists the members of each group, under the organization of
+    // the group. The endpoint gives organization membership objects, and
+    // `organization_memberships` already has them. Thus `map` keeps only the
+    // pair of ids that the events carry.
+    list: {
+      path: '/organizations/{organization_id}/groups/{group_id}/organization-memberships',
+      parent: {
+        stream: 'groups',
+        param: 'group_id',
+        from: 'path',
+        context: { organization_id: 'organization_id' },
+      },
+      map: (data, parent) => ({ group_id: parent['group_id'], organization_membership_id: data['id'] }),
     },
   },
   {

@@ -157,3 +157,162 @@ describe('per-parent backfill progress', () => {
     expect(listed()).toEqual([b, d])
   })
 })
+
+describe('group membership backfill', () => {
+  const groupMemberships = streamByName('group_memberships')!
+  let fake: FakeWorkOS
+  let states: Map<string, unknown>
+  /** Group payloads as the mirror stores them, tombstoned or not. */
+  let stored: Record<string, unknown>[]
+  /** The ids among them that are live. */
+  let live: string[]
+  let relinked: { data: Record<string, unknown>; updatedAt: string }[]
+  let upserts: number
+  let destination: Destination
+
+  beforeEach(() => {
+    resetIds()
+    fake = new FakeWorkOS()
+    states = new Map()
+    stored = []
+    live = []
+    relinked = []
+    upserts = 0
+    destination = {
+      init: async () => {},
+      close: async () => {},
+      upsert: async (_s, _e, rows) => {
+        upserts += rows.length
+        return { ...emptyStats(), created: rows.length }
+      },
+      delete: async () => emptyStats(),
+      relink: async (_s, _e, rows) => {
+        relinked.push(...rows)
+        return { ...emptyStats(), created: rows.length }
+      },
+      unlink: async () => emptyStats(),
+      liveIds: async (s) => (s.name === 'groups' ? [...live] : []),
+      rawRows: async (s) => (s.name === 'groups' ? [...stored] : []),
+      diffIds: async () => ({ matched: 0, localOnly: [], remoteOnly: [] }),
+      freshness: async (s) => ({
+        stream: s.name,
+        rows: 0,
+        deleted: 0,
+        lastSyncedAt: null,
+        stalenessSeconds: null,
+        lagSeconds: null,
+        lagSampleSize: 0,
+      }),
+      redact: async () => [],
+      getState: async <T>(env: string, stream: string) => (states.get(`${env}:${stream}`) as T | undefined) ?? null,
+      setState: async (env, stream, value) => {
+        states.set(`${env}:${stream}`, value)
+      },
+      setStateIfHeld: async () => true,
+      acquireLease: async (_e, holder) => ({ acquired: true, holder, expiresAt: null }),
+      releaseLease: async () => {},
+      getLease: async () => null,
+      reject: async () => {},
+      rejected: async () => [],
+      rejectedCount: async () => 0,
+      clearRejected: async () => 0,
+    }
+  })
+
+  const client = (fetchImpl: typeof fetch = fake.fetchImpl) =>
+    new WorkOSClient({ apiKey: 'sk_test_1', apiUrl: 'http://fake.workos.local', fetchImpl })
+  const run = (opts: { resume?: boolean; maxPages?: number; api?: WorkOSClient } = {}) =>
+    backfillStream(destination, opts.api ?? client(), new StateStore(destination), groupMemberships, {
+      env: 'prod',
+      resume: opts.resume,
+      budget: pageBudget(opts.maxPages),
+    })
+  /** A group of `orgId` with `n` members, stored and live in the mirror. */
+  const group = (orgId: string, n = 1) => {
+    const g = fake.createGroup(orgId)
+    const gid = g['id'] as string
+    for (let i = 0; i < n; i++) {
+      const om = fake.createMembership(fake.createUser()['id'] as string, orgId)
+      fake.addGroupMember(gid, om['id'] as string)
+    }
+    stored.push(g)
+    live.push(gid)
+    return gid
+  }
+  const memberListings = () => fake.requestLog.filter((r) => r.includes('/organization-memberships'))
+
+  it('lists each live group under its organization and relinks the members as id pairs', async () => {
+    const acme = fake.createOrganization()['id'] as string
+    const initech = fake.createOrganization()['id'] as string
+    const a = group(acme, 2)
+    const b = group(initech, 1)
+    // A tombstoned group is in the stored payloads but not live: it is not listed.
+    const gone = fake.createGroup(acme)
+    stored.push(gone)
+
+    expect(await run()).toMatchObject({ stream: 'group_memberships', complete: true, pages: 2 })
+    expect(memberListings().map((r) => r.split('?')[0])).toEqual([
+      `/organizations/${acme}/groups/${a}/organization-memberships`,
+      `/organizations/${initech}/groups/${b}/organization-memberships`,
+    ])
+    expect(upserts).toBe(0)
+    const pairs = relinked.map((r) => r.data)
+    expect(pairs).toEqual(
+      [...fake.groupMembers.entries()].flatMap(([gid, oms]) =>
+        [...oms].sort().map((om) => ({ group_id: gid, organization_membership_id: om })),
+      ),
+    )
+    expect(pairs).toHaveLength(3)
+    // Every row of the call carries one stamp: the time the listing began.
+    expect(new Set(relinked.map((r) => r.updatedAt)).size).toBe(1)
+  })
+
+  it('stamps the rows before the listing, so a removal made while it runs is newer', async () => {
+    const acme = fake.createOrganization()['id'] as string
+    const gid = group(acme, 1)
+    const om = [...fake.groupMembers.get(gid)!][0]!
+    // The member is removed just after the page that lists it is served. Its
+    // event is on the real clock, and the write that follows comes later still.
+    let removal: { created_at: string } | undefined
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const response = await fake.fetchImpl(input, init)
+      if (String(input).includes('/organization-memberships') && !removal) {
+        removal = fake.removeGroupMember(gid, om, { at: new Date().toISOString() })
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      return response
+    }) as typeof fetch
+
+    await run({ api: client(fetchImpl) })
+    expect(relinked.map((r) => r.data)).toEqual([{ group_id: gid, organization_membership_id: om }])
+    // The staleness gate lets the removal through on replay only if it is at
+    // least as new as the row.
+    expect(Date.parse(relinked[0]!.updatedAt)).toBeLessThanOrEqual(Date.parse(removal!.created_at))
+  })
+
+  it('pauses inside a group and resumes there, with the watermark of the groups before it', async () => {
+    const acme = fake.createOrganization()['id'] as string
+    const a = group(acme, 1)
+    const b = group(acme, 150)
+
+    expect(await run({ maxPages: 2 })).toMatchObject({ pages: 2, complete: false })
+    expect(states.get('prod:group_memberships')).toMatchObject({ status: 'running', doneThrough: a, parent: b })
+
+    const before = fake.requestLog.length
+    expect(await run({ resume: true })).toMatchObject({ pages: 1, complete: true })
+    const since = fake.requestLog.slice(before)
+    expect(since).toHaveLength(1)
+    expect(since[0]).toContain(`/groups/${b}/organization-memberships`)
+    expect(since[0]).toContain('after=')
+    expect(relinked).toHaveLength(151)
+  })
+
+  it('refuses to list a live group whose stored payload has no organization', async () => {
+    const acme = fake.createOrganization()['id'] as string
+    const gid = group(acme, 1)
+    stored = stored.map((g) => (g['id'] === gid ? { id: gid, name: 'no org' } : g))
+
+    await expect(run()).rejects.toThrow(/cannot list group_memberships for groups .* no organization_id/)
+    expect(memberListings()).toEqual([])
+  })
+})

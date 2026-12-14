@@ -59,14 +59,14 @@ organizations have admins), not to _enforce_ it.
 
 **Completeness for nearly every object.** Some streams cannot be complete:
 
-| Stream                                             | Limitation                                                                                                                                         |
-| -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sessions`                                         | Only active sessions are listable, and only per user. Ended sessions older than the event window are unrecoverable.                                |
-| `auth_attempts`                                    | No REST endpoint exists at all. History begins when you start syncing.                                                                             |
-| `organization_domains`                             | No standalone list endpoint; sourced from the organization payload. `reconcile` cannot check it.                                                   |
-| `group_memberships`, `directory_group_memberships` | Event-only. There is no list endpoint, so memberships that existed before you started syncing are not mirrored, and `reconcile` cannot check them. |
-| `directories`                                      | No `dsync.updated` event exists. A directory going `linked → invalid_credentials` emits nothing; only `reconcile` sees the change.                 |
-| `fga_resources`, `webhook_endpoints`               | No events at all. Opt-in, and exactly as fresh as your last `reconcile`.                                                                           |
+| Stream                               | Limitation                                                                                                                                         |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sessions`                           | Only active sessions are listable, and only per user. Ended sessions older than the event window are unrecoverable.                                |
+| `auth_attempts`                      | No REST endpoint exists at all. History begins when you start syncing.                                                                             |
+| `organization_domains`               | No standalone list endpoint; sourced from the organization payload. `reconcile` cannot check it.                                                   |
+| `directory_group_memberships`        | Event-only. There is no list endpoint, so memberships that existed before you started syncing are not mirrored, and `reconcile` cannot check them. |
+| `directories`                        | No `dsync.updated` event exists. A directory going `linked → invalid_credentials` emits nothing; only `reconcile` sees the change.                 |
+| `fga_resources`, `webhook_endpoints` | No events at all. Opt-in, and exactly as fresh as your last `reconcile`.                                                                           |
 
 **Ordering for events sharing a timestamp.** Two events can carry the same
 `updated_at`. The staleness gate uses `>=`, so the last one applied wins. That

@@ -342,6 +342,15 @@ export class SyncEngine {
       const unfinished = new Set<string>()
       for (const stream of ordered) {
         if (stream.mode === 'append') continue
+        const unlisted = this.unselectedParent(stream)
+        if (unlisted) {
+          results.push({ stream: stream.name, stats: emptyStats(), pages: 0, complete: true, skippedReason: unlisted })
+          // This call did not list the stream, so hold back its children. A
+          // child listed now would save a completion, and a resumed call
+          // would skip it after the operator selects the missing parent.
+          unfinished.add(stream.name)
+          continue
+        }
         const parent = stream.list?.parent?.stream
         if (parent && unfinished.has(parent)) {
           results.push({
@@ -397,6 +406,17 @@ export class SyncEngine {
       })
     }
     return results
+  }
+
+  /**
+   * The reason that the engine cannot list `stream` with this selection, or
+   * undefined if it can. The engine reads the parents of a per-parent stream
+   * from the mirror, and a parent stream that is not selected has no table.
+   */
+  private unselectedParent(stream: StreamDef): string | undefined {
+    const parent = stream.list?.parent?.stream
+    if (!parent || this.streams.some((s) => s.name === parent)) return undefined
+    return `parent stream ${parent} is not selected — select it to list ${stream.name}`
   }
 
   private suspectsFor(env: string): SuspectMap {
@@ -870,6 +890,19 @@ export class SyncEngine {
       const api = this.clientFor(env)
       const diffs: DiffResult[] = []
       for (const stream of chosen) {
+        const unlisted = this.unselectedParent(stream)
+        if (unlisted) {
+          diffs.push({
+            stream: stream.name,
+            matched: 0,
+            localOnly: [],
+            remoteOnly: [],
+            pages: 0,
+            complete: true,
+            skippedReason: unlisted,
+          })
+          continue
+        }
         if (options.resume && diffable(stream)) {
           const prior = await this.state.getReconcile(env.name, stream.name)
           if (prior?.status === 'complete') {
