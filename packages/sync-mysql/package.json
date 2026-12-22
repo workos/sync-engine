@@ -32,7 +32,7 @@
   },
   "dependencies": {
     "@workos/sync-engine": "workspace:*",
-    "mysql2": "^3.24.6"
+    "mysql2": "^3.25.0"
   },
   "optionalDependencies": {
     "@opentelemetry/sdk-node": "^0.300.0"
